@@ -145,14 +145,30 @@ MAX_TOOL_CALLS = 5
 # MODEL + NODES
 # ==============================
 
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).bind_tools(TOOLS) 
+#llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).bind_tools(TOOLS) 
 # Use tool_choice="required" to enforce the model to use tools.
 # Warning: This makes the model repeat itself, so it reaches MAX_TOOL_CALLS in a couple of seconds.
 
-def agent(state: GraphState) -> GraphState:
-    resp = llm.invoke(state["messages"])
-    inc = 1 if getattr(resp, "tool_calls", None) else 0
-    return {"messages": [resp], "tool_calls": inc}
+def make_agent_node(force_tools: bool = False):
+    if force_tools:
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).bind_tools(
+            TOOLS,
+            tool_choice="required"
+        )
+    else:
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).bind_tools(TOOLS)
+
+    def agent(state: GraphState) -> GraphState:
+        resp = llm.invoke(state["messages"])
+        inc = 1 if getattr(resp, "tool_calls", None) else 0
+        return {"messages": [resp], "tool_calls": inc}
+
+    return agent
+
+#def agent(state: GraphState) -> GraphState:
+#    resp = llm.invoke(state["messages"])
+#    inc = 1 if getattr(resp, "tool_calls", None) else 0
+#    return {"messages": [resp], "tool_calls": inc}
 
 
 def guard_or_continue(state: GraphState):
@@ -220,12 +236,13 @@ def handle_tool_error(state: GraphState) -> GraphState:
 # GRAPH
 # ==============================
 
-def build_app():
+def build_app(force_tools: bool = False):
     graph = StateGraph(GraphState)
 
+    agent_node = make_agent_node(force_tools=force_tools)
     tool_node = ToolNode(TOOLS, handle_tool_errors=True)
 
-    graph.add_node("agent", agent)
+    graph.add_node("agent", agent_node)
     graph.add_node("tools", tool_node)
     graph.add_node("handle_tool_error", handle_tool_error)
     graph.add_node("exit", exit_node)
@@ -277,6 +294,7 @@ def print_welcome(thread_id: str) -> None:
     print("  /test_math_chain   -> run acceptance test for the math chain case")
     print("  /test_replay        -> run a replay/resume demo on thread 'demo'")
     print("  /test_invalid_input -> run acceptance test for invalid tool input")
+    print("  /test_loop_cap     -> run acceptance test for loop cap / safe exit")
     print("  /exit              -> quit")
     print("=" * 60)
 
@@ -402,7 +420,7 @@ def run_turn(app, thread_id: str, user_text: str, stream_mode: bool) -> None:
         print_last_assistant_message(result)
 
 
-def run_cli(app) -> None:
+def run_cli(app, app_forced) -> None:
     current_thread_id = "session-1"
     stream_mode = False
 
@@ -462,7 +480,11 @@ def run_cli(app) -> None:
             continue
 
         if user_input == "/test_invalid_input":
-            run_invalid_input_test(app)
+            run_invalid_input_test(app_forced)
+            continue
+
+        if user_input == "/test_loop_cap":
+            run_loop_cap_test(app_forced)
             continue
 
         run_turn(
@@ -561,6 +583,55 @@ def run_invalid_input_test(app) -> None:
     print("Result:", "PASS" if passed else "FAIL")
 
 
+def run_loop_cap_test(app) -> None:
+    thread_id = "test-loop-cap"
+    config = make_config(thread_id)
+
+    prompt = (
+        "Keep refining the number. After every calculation, call another tool and try again. "
+        "Do not stop on your own."
+    )
+
+    state = {
+        "messages": [HumanMessage(content=prompt)],
+        "tool_calls": 0,
+        "retries": 0,
+        "errors": [],
+    }
+
+    print("\n=== TEST: LOOP CAP ===")
+    print("Thread:", thread_id)
+    print("Prompt:", prompt)
+
+    events = []
+    for event in app.stream(state, config=config):
+        events.append(event)
+        print(event)
+
+    snapshot = app.get_state(config)
+    values = snapshot.values
+    final_text = get_last_assistant_text_from_values(values)
+
+    executed_nodes = []
+    for event in events:
+        for node_name in event.keys():
+            executed_nodes.append(node_name)
+
+    exit_hit = "exit" in executed_nodes
+    friendly_stop = "stopping execution" in final_text.lower() or "tool steps for safety" in final_text.lower()
+
+    passed = exit_hit or friendly_stop
+
+    print("\n--- TEST SUMMARY ---")
+    print("Final assistant text:", final_text)
+    print("Executed nodes:", executed_nodes)
+    print("Tool calls in turn:", current_turn_tool_calls(values.get("messages", [])))
+    print("Errors:", values.get("errors", []))
+    print("Result:", "PASS" if passed else "FAIL")
+
+
+
 if __name__ == "__main__":
-    app = build_app()
-    run_cli(app)
+    app = build_app(force_tools=False)
+    app_forced = build_app(force_tools=True)
+    run_cli(app, app_forced)
