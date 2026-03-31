@@ -194,6 +194,7 @@ This ensures:
 
 ## Project Structure
 
+```
 project/
 ├── app.py                 # Entry point
 ├── cli.py                 # CLI interface
@@ -215,3 +216,4 @@ project/
 │   └── replay.py
 └── utils/                 # Helpers
     └── messages.py
+```
